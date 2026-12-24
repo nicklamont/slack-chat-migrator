@@ -3,6 +3,8 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+from google.auth.exceptions import RefreshError, TransportError
 from googleapiclient.errors import HttpError
 from httplib2 import Response
 
@@ -553,6 +555,48 @@ class TestSendMessage:
         assert state.messages.failed_messages[0]["channel"] == "general"
         assert state.messages.failed_messages[0]["ts"] == "1700000000.000001"
 
+    @pytest.mark.parametrize(
+        "error",
+        [
+            TransportError("network down"),
+            RefreshError("token refresh failed"),
+            OSError("connection reset"),
+        ],
+    )
+    def test_transport_error_returns_failed_result_and_records_failure(self, error):
+        """Transport-level errors are caught and returned as retryable failures."""
+        ctx, state, chat, ur, ap = _make_send_deps()
+        chat.create_message.side_effect = error
+        msg = {"ts": "1700000000.000001", "user": "U001", "text": "Hello"}
+
+        result = send_message(ctx, state, chat, ur, ap, "spaces/SPACE1", msg)
+
+        assert result.failed is True
+        assert result.error is not None
+        assert result.error_code is None
+        assert result.retryable is True
+        assert len(state.messages.failed_messages) == 1
+        assert state.messages.failed_messages[0]["channel"] == "general"
+        assert state.messages.failed_messages[0]["ts"] == "1700000000.000001"
+
+    def test_reaction_transport_error_keeps_message_marked_as_sent(self):
+        """A transport error in reaction processing keeps sent bookkeeping."""
+        ctx, state, chat, ur, ap = _make_send_deps()
+        msg = {
+            "ts": "1700000000.000001",
+            "user": "U001",
+            "text": "Hello",
+            "reactions": [{"name": "thumbsup", "users": ["U001"]}],
+        }
+        with patch(
+            "slack_chat_migrator.services.messages.message_sender.process_reactions_batch",
+            side_effect=TransportError("network down"),
+        ):
+            result = send_message(ctx, state, chat, ur, ap, "spaces/SPACE1", msg)
+
+        assert result.success is True
+        assert "general:1700000000.000001" in state.messages.sent_messages
+
     def test_update_mode_skips_already_sent_message(self):
         """Update mode skips messages already in sent_messages set."""
         ctx, state, chat, ur, ap = _make_send_deps(update_mode=True)
@@ -816,6 +860,33 @@ class TestProcessReactionsBatch:
         process_reactions_batch(
             ctx, state, chat, ur, "spaces/S1/messages/M1", reactions, "M1"
         )
+
+    def test_batch_execution_transport_error_is_caught(self):
+        """TransportError during batch.execute() is logged and does not raise."""
+        ctx, state, chat, ur = self._setup()
+        mock_delegate = MagicMock()
+        ur.get_delegate.return_value = mock_delegate
+        mock_batch = MagicMock()
+        mock_batch.execute.side_effect = TransportError("network down")
+        mock_delegate.new_batch_http_request.return_value = mock_batch
+        reactions = [{"name": "thumbsup", "users": ["U001"]}]
+
+        process_reactions_batch(
+            ctx, state, chat, ur, "spaces/S1/messages/M1", reactions, "M1"
+        )
+
+    def test_admin_reaction_transport_error_is_caught(self):
+        """TransportError in the admin fallback is logged and does not raise."""
+        ctx, state, chat, ur = self._setup()
+        ur.get_delegate.return_value = chat
+        chat.create_reaction.side_effect = TransportError("network down")
+        reactions = [{"name": "thumbsup", "users": ["U001"]}]
+
+        process_reactions_batch(
+            ctx, state, chat, ur, "spaces/S1/messages/M1", reactions, "M1"
+        )
+
+        chat.create_reaction.assert_called()
 
     def test_exception_in_reaction_processing_is_caught(self):
         """General exceptions during reaction processing are caught gracefully."""

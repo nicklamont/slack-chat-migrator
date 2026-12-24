@@ -10,6 +10,7 @@ import logging
 import os
 import signal
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -361,6 +362,55 @@ class SlackToChatMigrator:
         """Get a list of all channel names from the export directory."""
         return [d.name for d in self.export_root.iterdir() if d.is_dir()]
 
+    def _run_channel_loop(
+        self,
+        all_channel_dirs: list[Path],
+        checkpoint: CheckpointData,
+        checkpoint_path: Path,
+    ) -> None:
+        """Process each channel directory, isolating per-channel failures."""
+        for ch in all_channel_dirs:
+            channel_name = ch.name
+            if channel_name in checkpoint.completed_channels:
+                log_with_context(
+                    logging.INFO,
+                    f"Skipping channel {channel_name} (already completed in previous run)",
+                )
+                continue
+
+            try:
+                result = self.channel_processor.process_channel(ch)
+            except Exception as e:
+                log_with_context(
+                    logging.ERROR,
+                    f"Unexpected error processing channel {channel_name}: {e}",
+                    channel=channel_name,
+                )
+                log_with_context(
+                    logging.DEBUG,
+                    f"Exception traceback: {traceback.format_exc()}",
+                    channel=channel_name,
+                )
+                self.state.errors.migration_issues[channel_name] = (
+                    f"Unexpected error: {e}"
+                )
+                if self.ctx.config.abort_on_error:
+                    log_with_context(
+                        logging.WARNING,
+                        "Aborting import due to errors (abort_on_error is enabled in config)",
+                        channel=channel_name,
+                    )
+                    break
+                continue
+
+            if result.should_abort:
+                break
+
+            # Only checkpoint channels that completed without errors
+            if not result.had_errors:
+                checkpoint.completed_channels[channel_name] = now_iso()
+                save_checkpoint(checkpoint_path, checkpoint)
+
     def _emit_phase(self, phase: str) -> None:
         """Emit a phase-change event if a progress tracker is active."""
         if self._progress_tracker:
@@ -479,23 +529,7 @@ class SlackToChatMigrator:
                 attachment_processor=self.attachment_processor,
                 progress_tracker=self._progress_tracker,
             )
-            for ch in all_channel_dirs:
-                channel_name = ch.name
-                if channel_name in checkpoint.completed_channels:
-                    log_with_context(
-                        logging.INFO,
-                        f"Skipping channel {channel_name} (already completed in previous run)",
-                    )
-                    continue
-
-                result = self.channel_processor.process_channel(ch)
-                if result.should_abort:
-                    break
-
-                # Only checkpoint channels that completed without errors
-                if not result.had_errors:
-                    checkpoint.completed_channels[channel_name] = now_iso()
-                    save_checkpoint(checkpoint_path, checkpoint)
+            self._run_channel_loop(all_channel_dirs, checkpoint, checkpoint_path)
 
             self._emit_phase("Finalizing")
 

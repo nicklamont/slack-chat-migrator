@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from google.auth.exceptions import RefreshError
+from google.auth.exceptions import RefreshError, TransportError
 from googleapiclient.errors import HttpError
 from httplib2 import Response
 
@@ -222,6 +222,61 @@ class TestProcessChannel:
 
         assert should_abort is False
         assert had_errors is True
+
+    @patch(
+        "slack_chat_migrator.core.channel_processor.should_process_channel",
+        return_value=True,
+    )
+    @patch(
+        "slack_chat_migrator.core.channel_processor.create_space",
+        side_effect=HttpError(resp=Response({"status": "409"}), content=b"Conflict"),
+    )
+    def test_conflict_on_space_creation_skips_channel_without_abort(
+        self, mock_create, mock_should, tmp_path
+    ):
+        """A non-403 HttpError on space creation fails only this channel."""
+        processor = _make_processor(export_root=tmp_path)
+
+        ch_dir = tmp_path / "general"
+        ch_dir.mkdir()
+
+        with patch.object(processor, "_setup_channel_logging"):
+            should_abort, had_errors = processor.process_channel(ch_dir)
+
+        assert should_abort is False
+        assert had_errors is True
+        assert "general" in processor.state.errors.migration_issues
+        assert (
+            "Space creation failed"
+            in processor.state.errors.migration_issues["general"]
+        )
+
+    @patch(
+        "slack_chat_migrator.core.channel_processor.should_process_channel",
+        return_value=True,
+    )
+    @patch(
+        "slack_chat_migrator.core.channel_processor.create_space",
+        side_effect=TransportError("network down"),
+    )
+    def test_transport_error_on_space_creation_respects_abort_on_error(
+        self, mock_create, mock_should, tmp_path
+    ):
+        """A transport error on space creation records the issue and aborts when configured."""
+        processor = _make_processor(abort_on_error=True, export_root=tmp_path)
+
+        ch_dir = tmp_path / "general"
+        ch_dir.mkdir()
+
+        with patch.object(processor, "_setup_channel_logging"):
+            should_abort, had_errors = processor.process_channel(ch_dir)
+
+        assert should_abort is True
+        assert had_errors is True
+        assert (
+            "Space creation failed"
+            in processor.state.errors.migration_issues["general"]
+        )
 
     @patch(
         "slack_chat_migrator.core.channel_processor.add_users_to_space",

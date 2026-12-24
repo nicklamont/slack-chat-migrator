@@ -7,6 +7,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
+from google.auth.exceptions import RefreshError, TransportError
 from googleapiclient.errors import HttpError
 
 from slack_chat_migrator.constants import BOT_SUBTYPES, SYSTEM_SUBTYPES
@@ -321,15 +322,23 @@ def _handle_send_result(
             ts=ts,
             message_id=final_message_id,
         )
-        process_reactions_batch(
-            ctx,
-            state,
-            chat,
-            user_resolver,
-            message_name,
-            message["reactions"],
-            final_message_id,
-        )
+        try:
+            process_reactions_batch(
+                ctx,
+                state,
+                chat,
+                user_resolver,
+                message_name,
+                message["reactions"],
+                final_message_id,
+            )
+        except (HttpError, RefreshError, TransportError, OSError) as e:
+            log_with_context(
+                logging.WARNING,
+                f"Failed to process reactions for message {ts}: {e}",
+                channel=channel,
+                ts=ts,
+            )
 
     log_with_context(
         logging.DEBUG,
@@ -345,15 +354,17 @@ def _handle_send_result(
 
 def _handle_send_error(
     state: MigrationState,
-    error: HttpError,
+    error: Exception,
     message: dict[str, Any],
     ts: str,
     channel: str | None,
     payload: dict[str, Any] | None = None,
 ) -> SendResult:
-    """Log and record an ``HttpError`` that occurred while sending a message.
+    """Log and record an error that occurred while sending a message.
 
-    Returns a :class:`SendResult` encoding the error details.
+    Handles ``HttpError`` as well as transport-level errors (``TransportError``,
+    ``RefreshError``, ``OSError``).  Returns a :class:`SendResult` encoding the
+    error details.
     """
     error_message = f"Failed to send message: {error}"
     status_code: int | None = error.resp.status if hasattr(error, "resp") else None
@@ -401,7 +412,7 @@ def _handle_send_error(
     )
     state.messages.failed_messages.append(failed_msg)
 
-    retryable = status_code is not None and (status_code == 429 or status_code >= 500)
+    retryable = status_code is None or status_code == 429 or status_code >= 500
     return SendResult(
         error=error_message,
         error_code=status_code,
@@ -617,6 +628,8 @@ def send_message(
 
         return SendResult(message_name=message_name)
     except HttpError as e:
+        return _handle_send_error(state, e, message, ts, channel, payload=payload)
+    except (TransportError, RefreshError, OSError) as e:
         return _handle_send_error(state, e, message, ts, channel, payload=payload)
 
 

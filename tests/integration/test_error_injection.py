@@ -10,7 +10,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from google.auth.exceptions import TransportError
+from googleapiclient.errors import HttpError
+from httplib2 import Response
 
+from slack_chat_migrator.core import channel_processor as channel_processor_module
+from slack_chat_migrator.services.messages import message_sender
 from tests.integration.conftest import (
     GENERAL_CHANNEL,
     RANDOM_CHANNEL,
@@ -204,3 +209,78 @@ class TestErroredCallsStillCaptured:
         assert m._dry_run_chat_service is not None
         # Both calls (the errored one and the successful one) are captured
         assert len(m._dry_run_chat_service.captured_messages) == 2
+
+
+class TestTransportErrorMessageContinues:
+    """A transport error on one message fails only that message."""
+
+    def test_transport_error_fails_only_that_message(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        build_export(
+            tmp_path,
+            users=USERS,
+            channels=[GENERAL_CHANNEL],
+            messages_by_channel={"general": make_messages(3)},
+        )
+        m = make_migrator(tmp_path)
+        calls = {"count": 0}
+
+        class _FlakyChat:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def create_message(self, **kwargs):
+                calls["count"] += 1
+                if calls["count"] == 2:
+                    raise TransportError("network down")
+                return self._inner.create_message(**kwargs)
+
+        monkeypatch.setattr(
+            message_sender,
+            "_resolve_chat_service",
+            lambda *args, **kwargs: _FlakyChat(args[0]),
+        )
+
+        assert m.migrate() is True
+
+        summary = m.state.progress.migration_summary
+        assert summary["messages_created"] == 2
+        assert len(m.state.messages.failed_messages) == 1
+        assert m.state.messages.failed_messages[0]["channel"] == "general"
+
+
+class TestNon403SpaceErrorContinues:
+    """A non-403 space-creation error fails only that channel."""
+
+    def test_conflict_on_one_space_does_not_abort_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        build_export(
+            tmp_path,
+            users=USERS,
+            channels=[GENERAL_CHANNEL, RANDOM_CHANNEL],
+            messages_by_channel={
+                "general": make_messages(3),
+                "random": make_messages(2),
+            },
+        )
+        m = make_migrator(tmp_path)
+        real_create_space = channel_processor_module.create_space
+
+        def flaky_create_space(ctx, state, chat, user_resolver, channel):
+            if channel == "general":
+                raise HttpError(Response({"status": "409"}), b"Conflict")
+            return real_create_space(ctx, state, chat, user_resolver, channel)
+
+        monkeypatch.setattr(
+            channel_processor_module, "create_space", flaky_create_space
+        )
+
+        assert m.migrate() is True
+
+        summary = m.state.progress.migration_summary
+        assert "general" in summary["channels_processed"]
+        assert "random" in summary["channels_processed"]
+        assert "general" in m.state.errors.migration_issues
+        assert summary["messages_created"] == 2
