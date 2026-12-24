@@ -134,15 +134,14 @@ class ChannelProcessor:
         # Create or reuse space
         try:
             space, is_newly_created = self._create_or_reuse_space(ch_dir)
-        except SpacePermissionError:
-            log_with_context(
-                logging.WARNING,
-                f"Skipping channel {channel} due to space creation permission error",
-                channel=channel,
-            )
-            if self.progress_tracker:
-                self.progress_tracker.channel_complete(channel)
-            return ChannelResult(should_abort=False, had_errors=True)
+        except (
+            SpacePermissionError,
+            HttpError,
+            RefreshError,
+            TransportError,
+            OSError,
+        ) as e:
+            return self._space_error_result(channel, e)
 
         # Set current space
         self.state.context.current_space = space
@@ -248,6 +247,27 @@ class ChannelProcessor:
             is_debug_api_enabled(),
         )
         self.state.spaces.channel_handlers[channel] = channel_handler
+
+    def _space_error_result(self, channel: str, error: Exception) -> ChannelResult:
+        """Build the result for a channel whose space creation failed."""
+        if self.progress_tracker:
+            self.progress_tracker.channel_complete(channel)
+        if isinstance(error, SpacePermissionError):
+            log_with_context(
+                logging.WARNING,
+                f"Skipping channel {channel} due to space creation permission error",
+                channel=channel,
+            )
+            return ChannelResult(should_abort=False, had_errors=True)
+        log_with_context(
+            logging.ERROR,
+            f"Failed to create or reuse space for channel {channel}: {error}",
+            channel=channel,
+        )
+        self.state.errors.migration_issues[channel] = f"Space creation failed: {error}"
+        return ChannelResult(
+            should_abort=self.ctx.config.abort_on_error, had_errors=True
+        )
 
     def _create_or_reuse_space(self, ch_dir: Path) -> tuple[str, bool]:
         """Create a new space or reuse an existing one.

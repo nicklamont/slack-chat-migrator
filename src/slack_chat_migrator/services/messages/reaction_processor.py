@@ -11,6 +11,7 @@ import logging
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
+from google.auth.exceptions import RefreshError, TransportError
 from googleapiclient.errors import HttpError
 from googleapiclient.http import BatchHttpRequest
 
@@ -269,11 +270,11 @@ def _process_admin_reactions(
         try:
             reaction_body = {"emoji": {"unicode": emo}}
             chat.create_reaction(parent=message_name, body=reaction_body)
-        except HttpError as e:
+        except (HttpError, RefreshError, TransportError, OSError) as e:
             log_with_context(
                 logging.WARNING,
                 f"Failed to add reaction via admin fallback: {e}",
-                error_code=e.resp.status,
+                error_code=e.resp.status if isinstance(e, HttpError) else str(e),
                 user=email,
                 message_id=message_id,
                 channel=state.context.current_channel,
@@ -310,7 +311,7 @@ def _add_reactions_to_batch(
             )
             try:
                 svc.create_reaction(parent=message_name, body=reaction_body)
-            except HttpError as inner_e:
+            except (HttpError, RefreshError, TransportError, OSError) as inner_e:
                 log_with_context(
                     logging.WARNING,
                     f"Failed to add reaction in fallback mode: {inner_e}",
@@ -336,7 +337,7 @@ def _execute_reaction_batches(
                 channel=state.context.current_channel,
             )
             batch.execute()
-        except HttpError as e:
+        except (HttpError, RefreshError, TransportError, OSError) as e:
             log_with_context(
                 logging.WARNING,
                 f"Reaction batch execution failed for user {email}: {e}",
